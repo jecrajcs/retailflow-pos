@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { Link } from "@tanstack/react-router";
+import { toast } from "sonner";
 import {
+  Barcode,
   Boxes,
   ChartNoAxesCombined,
   ClipboardList,
@@ -9,14 +11,20 @@ import {
   MapPin,
   PackageSearch,
   ScanBarcode,
+  ScanLine,
   Vault,
   CircleHelp,
   ShieldCheck,
   type LucideIcon,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { useAccess, canAccessLocation, canManage } from "@/lib/access";
+import { getBrowserStorage } from "@/lib/browser-storage";
+import { useAccess, canAccessLocation } from "@/lib/access";
+import { openPhoneScannerDialog } from "@/lib/phone-scanner-events";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { retailApi, userFacingError } from "@/lib/retail-api";
 import {
   Dialog,
   DialogContent,
@@ -33,6 +41,7 @@ const links: Array<{ to: string; label: string; icon: LucideIcon }> = [
   { to: "/billing", label: "Billing", icon: ScanBarcode },
   { to: "/sales", label: "Sales", icon: ChartNoAxesCombined },
   { to: "/inventory", label: "Inventory", icon: Boxes },
+  { to: "/barcodes", label: "Barcodes", icon: Barcode },
   { to: "/purchases", label: "Purchases", icon: ClipboardList },
   { to: "/cash-drawer", label: "Cash Drawer", icon: Vault },
   { to: "/manager", label: "Manager", icon: PackageSearch },
@@ -43,7 +52,7 @@ export function AppNav({ active }: { active: string }) {
   const { data: locations = [] } = useLocations();
   const [locationId, setLocationId] = useState("");
   useEffect(() => {
-    const read = () => setLocationId(window.localStorage.getItem("pos-location-id") ?? "");
+    const read = () => setLocationId(getBrowserStorage("pos-location-id") ?? "");
     read();
     window.addEventListener("retailflow:location-change", read);
     window.addEventListener("storage", read);
@@ -57,10 +66,22 @@ export function AppNav({ active }: { active: string }) {
   const activeLocations = locations.filter((location) => canAccessLocation(profile, location.id));
   const shiftOpen = sessions.some((session) => session.status === "OPEN");
   const visibleLinks = links.filter(({ to }) => {
-    if (to === "/admin") return profile?.role === "ADMIN";
-    if (to === "/manager") return profile?.role === "MANAGER";
-    if (to === "/purchases") return canManage(profile);
-    return true;
+    if (!profile) return false;
+    if (profile.role === "CASHIER") return ["/billing", "/cash-drawer"].includes(to);
+    if (profile.role === "WAREHOUSE") return ["/inventory", "/barcodes"].includes(to);
+    if (profile.role === "MANAGER")
+      return [
+        "/",
+        "/sales",
+        "/inventory",
+        "/purchases",
+        "/cash-drawer",
+        "/manager",
+        "/barcodes",
+      ].includes(to);
+    return ["/", "/admin", "/sales", "/inventory", "/purchases", "/manager", "/barcodes"].includes(
+      to,
+    );
   });
   return (
     <>
@@ -71,9 +92,9 @@ export function AppNav({ active }: { active: string }) {
             className="mr-2 flex shrink-0 items-center gap-2 text-sm font-bold tracking-tight sm:mr-3"
           >
             <span className="flex h-6 w-6 items-center justify-center rounded-md bg-primary font-display text-xs text-primary-foreground">
-              R
+              D
             </span>
-            Retail<span className="text-primary">Hub</span>
+            <span className="text-primary">DailyPlazaa</span>
           </Link>
           <nav className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto py-1">
             {visibleLinks.map(({ to, label, icon: Icon }) => (
@@ -92,16 +113,20 @@ export function AppNav({ active }: { active: string }) {
               </Link>
             ))}
           </nav>
+          <Button
+            type="button"
+            variant="outline"
+            size="icon"
+            className="h-8 w-8 shrink-0"
+            title="Connect a phone scanner"
+            aria-label="Connect a phone scanner"
+            onClick={openPhoneScannerDialog}
+          >
+            <ScanLine className="h-4 w-4" />
+          </Button>
           {profile && (
             <div className="ml-auto flex shrink-0 items-center gap-2 border-l pl-2 sm:pl-3">
-              <span className="hidden text-right sm:block">
-                <span className="block max-w-28 truncate text-[11px] font-medium">
-                  {profile.display_name}
-                </span>
-                <span className="block text-[9px] text-muted-foreground">
-                  {profile.role.toLowerCase()} · {online ? "online" : "offline"}
-                </span>
-              </span>
+              <UsernameProfileDialog />
               <span
                 className="hidden max-w-36 items-center gap-1 truncate rounded-md border bg-muted/40 px-2 py-1 text-[10px] text-muted-foreground md:flex"
                 title={`${currentLocation?.name ?? "No outlet selected"} · ${shiftOpen ? "shift open" : "shift closed"}`}
@@ -138,7 +163,7 @@ export function AppNav({ active }: { active: string }) {
             <DialogContent className="max-w-lg">
               <DialogHeader>
                 <DialogTitle>
-                  Quick guide · {links.find((link) => link.to === active)?.label ?? "RetailFlow"}
+                  Quick guide · {links.find((link) => link.to === active)?.label ?? "DailyPlazaa"}
                 </DialogTitle>
                 <DialogDescription>
                   Short steps for this screen. Close the guide at any time and reopen it from the
@@ -156,12 +181,6 @@ export function AppNav({ active }: { active: string }) {
               </div>
             </DialogContent>
           </Dialog>
-          <div className="ml-2 hidden shrink-0 items-center gap-1.5 text-[10px] text-muted-foreground xl:flex">
-            <span className="rounded border px-1.5 py-0.5 font-mono">F1</span> scan
-            <span className="rounded border px-1.5 py-0.5 font-mono">F2</span> quick add
-            <span className="rounded border px-1.5 py-0.5 font-mono">F3</span> customer
-            <span className="rounded border px-1.5 py-0.5 font-mono">F4</span> pay
-          </div>
         </div>
       </header>
       {profile && activeLocations.length === 0 && (
@@ -189,11 +208,80 @@ export function AppNav({ active }: { active: string }) {
   );
 }
 
+function UsernameProfileDialog() {
+  const { profile, refresh } = useAccess();
+  const [open, setOpen] = useState(false);
+  const [username, setUsername] = useState(profile?.username ?? "");
+  const [saving, setSaving] = useState(false);
+  useEffect(() => setUsername(profile?.username ?? ""), [profile?.username]);
+  if (!profile) return null;
+  async function save() {
+    if (!username.trim() || saving) return;
+    setSaving(true);
+    try {
+      const result = await retailApi<{ username: string }>("/api/staff-username", {
+        method: "POST",
+        json: { username },
+      });
+      setUsername(result.username);
+      await refresh();
+      setOpen(false);
+    } catch (error) {
+      toast.error("Could not update username", {
+        description: userFacingError(error, "Check availability and try again."),
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogTrigger asChild>
+        <button className="hidden text-right sm:block" title="Edit your profile username">
+          <span className="block max-w-28 truncate text-[11px] font-medium">
+            {profile.display_name}
+          </span>
+          <span className="block text-[9px] text-muted-foreground">
+            {profile.username} · {profile.role.toLowerCase()}
+          </span>
+        </button>
+      </DialogTrigger>
+      <DialogContent className="max-w-sm">
+        <DialogHeader>
+          <DialogTitle>My profile</DialogTitle>
+          <DialogDescription>
+            Your username can be used with your password to sign in.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="space-y-1">
+          <Label htmlFor="my-username">Username</Label>
+          <Input
+            id="my-username"
+            autoComplete="username"
+            value={username}
+            onChange={(event) => setUsername(event.target.value)}
+            placeholder="Choose a username"
+          />
+          <p className="text-xs text-muted-foreground">
+            3–32 letters, numbers, dots, underscores or hyphens. Availability is checked when saved.
+          </p>
+        </div>
+        <Button
+          onClick={() => void save()}
+          disabled={saving || !username.trim() || username === profile.username}
+        >
+          {saving ? "Checking…" : "Save username"}
+        </Button>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 function guideFor(route: string) {
   const guides: Record<string, string[]> = {
     "/": [
       "Check today’s saved sales, outstanding balances, low stock and sync status.",
-      "Use New bill to start billing for an assigned outlet.",
+      "Open Billing to scan items for an assigned outlet.",
       "Sync now sends queued operations when the network is available.",
     ],
     "/admin": [
@@ -202,9 +290,9 @@ function guideFor(route: string) {
       "Use the network-wide inventory, sales and operations links to review all active locations.",
     ],
     "/billing": [
-      "Select the outlet and choose a customer or Walk-in before scanning.",
-      "Scan or type a name/SKU; use arrow keys and Enter to select. F2 adds an unknown barcode.",
-      "Use the bill tabs to hold and switch customers. Pay saves the completed sale locally.",
+      "Select a customer by name or mobile before adding sale items.",
+      "Scan or search by barcode, SKU, name, category or variant. Enter adds the selected match.",
+      "Pay records the split tender and starts the next customer selection.",
     ],
     "/sales": [
       "Search by bill, customer or phone; narrow the register by date, outlet or payment status.",

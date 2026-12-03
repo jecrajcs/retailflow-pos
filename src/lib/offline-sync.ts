@@ -11,11 +11,14 @@ import {
   type OutboxOperation,
 } from "@/lib/local-db";
 import { mergeReplicaRows } from "@/lib/replica-merge-policy";
+import { LOCAL_E2E_AUTH_ENABLED } from "@/lib/local-e2e";
 
 type SyncResult = { synced: number; pending: number; failed: number };
 
 let syncPromise: Promise<SyncResult> | null = null;
 let started = false;
+let retryAttempt = 0;
+let retryTimer: number | null = null;
 
 const REMOTE_COLLECTIONS: Array<{ table: string; store: LocalStoreName }> = [
   { table: "locations", store: "locations" },
@@ -34,6 +37,10 @@ const REMOTE_COLLECTIONS: Array<{ table: string; store: LocalStoreName }> = [
   { table: "stock_transfer_items", store: "transfer_items" },
   { table: "stock_adjustments", store: "stock_adjustments" },
   { table: "inventory_sync_alerts", store: "sync_alerts" },
+  { table: "location_product_assignments", store: "location_products" },
+  { table: "uncounted_sales", store: "uncounted_sales" },
+  { table: "barcode_candidates", store: "barcode_candidates" },
+  { table: "category_reviews", store: "category_reviews" },
 ];
 
 function online() {
@@ -48,6 +55,7 @@ function emitSyncStatus(detail: Record<string, unknown>) {
 
 /** Refreshes the local replica in the background. It never gates screen rendering. */
 export async function refreshLocalReplica() {
+  if (LOCAL_E2E_AUTH_ENABLED) return;
   if (!online()) return;
   try {
     let snapshot: { tables: Record<string, KeyedRecord[]> };
@@ -111,6 +119,8 @@ async function mergeRemoteCollection(
           product_id: item["product_id"],
           quantity: item["quantity"],
           unit_cost: item["unit_cost"],
+          manufactured_on: item["manufactured_on"],
+          expires_on: item["expires_on"],
         })),
         sync_status: "SYNCED",
       };
@@ -186,6 +196,12 @@ async function markRecordStatus(
 }
 
 export function syncOutbox(): Promise<SyncResult> {
+  if (LOCAL_E2E_AUTH_ENABLED)
+    return getPendingOperations().then((operations) => ({
+      synced: 0,
+      pending: operations.length,
+      failed: 0,
+    }));
   if (syncPromise) return syncPromise;
   syncPromise = (async () => {
     if (!online()) return { synced: 0, pending: (await getPendingOperations()).length, failed: 0 };
@@ -263,8 +279,32 @@ export function syncOutbox(): Promise<SyncResult> {
       failed,
       at: new Date().toISOString(),
     });
-    if (pending > 0 && failed === 0 && online() && typeof window !== "undefined")
-      window.setTimeout(() => void syncOutbox(), 0);
+    if (pending === 0) {
+      retryAttempt = 0;
+      if (retryTimer !== null && typeof window !== "undefined") {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+    } else if (online() && typeof window !== "undefined") {
+      if (failed === 0) {
+        retryAttempt = 0;
+        window.setTimeout(() => {
+          void syncOutbox().catch((error) =>
+            console.error("DailyPlazaa queued sync could not continue", error),
+          );
+        }, 0);
+      } else {
+        if (retryTimer !== null) window.clearTimeout(retryTimer);
+        const delay = Math.min(60_000, 5_000 * 2 ** retryAttempt);
+        retryAttempt += 1;
+        retryTimer = window.setTimeout(() => {
+          retryTimer = null;
+          void syncOutbox().catch((error) =>
+            console.error("DailyPlazaa queued sync retry failed", error),
+          );
+        }, delay);
+      }
+    }
     return { synced, pending, failed };
   })().finally(() => {
     syncPromise = null;
@@ -273,19 +313,21 @@ export function syncOutbox(): Promise<SyncResult> {
 }
 
 export function startOfflineSync() {
-  if (started || typeof window === "undefined") return;
+  if (LOCAL_E2E_AUTH_ENABLED || started || typeof window === "undefined") return;
   started = true;
   void refreshLocalReplica()
     .then(() => syncOutbox())
-    .catch((error) => console.error("RetailFlow offline sync could not start", error));
+    .catch((error) => console.error("DailyPlazaa offline sync could not start", error));
   const onOnline = () => {
     void refreshLocalReplica()
       .then(() => syncOutbox())
-      .catch((error) => console.error("RetailFlow reconnect sync failed", error));
+      .catch((error) => console.error("DailyPlazaa reconnect sync failed", error));
   };
   const onVisible = () => {
     if (document.visibilityState === "visible" && online()) {
-      void syncOutbox().catch((error) => console.error("RetailFlow background sync failed", error));
+      void syncOutbox().catch((error) =>
+        console.error("DailyPlazaa background sync failed", error),
+      );
     }
   };
   window.addEventListener("online", onOnline);
@@ -295,7 +337,7 @@ export function startOfflineSync() {
     window.setTimeout(() => {
       void refreshLocalReplica()
         .then(() => syncOutbox())
-        .catch((error) => console.error("RetailFlow session sync failed", error));
+        .catch((error) => console.error("DailyPlazaa session sync failed", error));
     }, 0);
   });
 }

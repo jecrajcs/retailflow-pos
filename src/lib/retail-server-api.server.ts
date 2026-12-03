@@ -33,6 +33,10 @@ const REMOTE_TABLES = [
   "stock_transfer_items",
   "stock_adjustments",
   "inventory_sync_alerts",
+  "location_product_assignments",
+  "uncounted_sales",
+  "barcode_candidates",
+  "category_reviews",
 ] as const;
 
 type PublicInvoiceQuery = PromiseLike<{
@@ -105,16 +109,24 @@ export function projectStaffSensitiveTables(
   customers: RetailRow[],
   role: StaffAccessProfile["role"],
 ) {
-  if (role !== "CASHIER") return { products, customers };
+  if (role !== "CASHIER" && role !== "WAREHOUSE") return { products, customers };
 
   return {
     products: products.map(
       ({ purchase_cost: _purchaseCost, preferred_supplier: _supplier, ...product }) => product,
     ),
-    customers: customers.map(
-      ({ age_group: _ageGroup, gender: _gender, visits: _visits, notes: _notes, ...customer }) =>
-        customer,
-    ),
+    customers:
+      role === "WAREHOUSE"
+        ? []
+        : customers.map(
+            ({
+              age_group: _ageGroup,
+              gender: _gender,
+              visits: _visits,
+              notes: _notes,
+              ...customer
+            }) => customer,
+          ),
   };
 }
 
@@ -159,8 +171,13 @@ export async function loadAuthorizedSnapshot(profile: StaffAccessProfile) {
   const visibleLocations = locations.filter(
     (row) => row["is_active"] !== false && locationIsVisible(profile, row["id"], allowedLocations),
   );
-  const invoices = (rowsByTable.get("invoices") ?? []).filter((row) =>
-    locationIsVisible(profile, row["location_id"], allowedLocations),
+  const invoices = (rowsByTable.get("invoices") ?? []).filter(
+    (row) =>
+      ((profile.role === "ADMIN" || profile.role === "MANAGER") &&
+        locationIsVisible(profile, row["location_id"], allowedLocations)) ||
+      (profile.role === "CASHIER" &&
+        row["cashier_id"] === profile.user_id &&
+        locationIsVisible(profile, row["location_id"], allowedLocations)),
   );
   const invoiceIds = new Set(invoices.map((row) => String(row["id"])));
   const transfers = (rowsByTable.get("stock_transfers") ?? []).filter(
@@ -190,30 +207,43 @@ export async function loadAuthorizedSnapshot(profile: StaffAccessProfile) {
       locationIsVisible(profile, row["location_id"], allowedLocations),
     ),
     invoices,
-    invoice_items: (rowsByTable.get("invoice_items") ?? []).filter((row) =>
-      invoiceIds.has(String(row["invoice_id"])),
-    ),
+    invoice_items: (rowsByTable.get("invoice_items") ?? [])
+      .filter((row) => invoiceIds.has(String(row["invoice_id"])))
+      .map((row) =>
+        profile.role === "CASHIER" || profile.role === "WAREHOUSE"
+          ? (({ unit_cost_snapshot: _cost, ...safe }) => safe)(row)
+          : row,
+      ),
     payments: (rowsByTable.get("payments") ?? []).filter((row) =>
       invoiceIds.has(String(row["invoice_id"])),
     ),
     stock_movements: (rowsByTable.get("stock_movements") ?? []).filter((row) =>
       locationIsVisible(profile, row["location_id"], allowedLocations),
     ),
-    cashier_shortcuts: (rowsByTable.get("cashier_shortcuts") ?? []).filter((row) =>
-      locationIsVisible(profile, row["location_id"], allowedLocations),
-    ),
-    cash_drawer_sessions: (rowsByTable.get("cash_drawer_sessions") ?? []).filter((row) =>
-      locationIsVisible(profile, row["location_id"], allowedLocations),
-    ),
+    cashier_shortcuts:
+      profile.role === "WAREHOUSE"
+        ? []
+        : (rowsByTable.get("cashier_shortcuts") ?? []).filter((row) =>
+            locationIsVisible(profile, row["location_id"], allowedLocations),
+          ),
+    cash_drawer_sessions:
+      profile.role === "WAREHOUSE"
+        ? []
+        : (rowsByTable.get("cash_drawer_sessions") ?? []).filter((row) =>
+            locationIsVisible(profile, row["location_id"], allowedLocations),
+          ),
     purchase_receipts: receipts,
     purchase_receipt_items: purchases
       ? (rowsByTable.get("purchase_receipt_items") ?? []).filter((row) =>
           receiptIds.has(String(row["receipt_id"])),
         )
       : [],
-    cash_transactions: (rowsByTable.get("cash_transactions") ?? []).filter((row) =>
-      locationIsVisible(profile, row["location_id"], allowedLocations),
-    ),
+    cash_transactions:
+      profile.role === "WAREHOUSE"
+        ? []
+        : (rowsByTable.get("cash_transactions") ?? []).filter((row) =>
+            locationIsVisible(profile, row["location_id"], allowedLocations),
+          ),
     stock_transfers: transfers,
     stock_transfer_items: (rowsByTable.get("stock_transfer_items") ?? []).filter((row) =>
       transferIds.has(String(row["transfer_id"])),
@@ -230,6 +260,25 @@ export async function loadAuthorizedSnapshot(profile: StaffAccessProfile) {
             locationIsVisible(profile, row["location_id"], allowedLocations),
           )
         : [],
+    location_product_assignments: (rowsByTable.get("location_product_assignments") ?? []).filter(
+      (row) => locationIsVisible(profile, row["location_id"], allowedLocations),
+    ),
+    uncounted_sales:
+      profile.role === "ADMIN" || profile.role === "MANAGER"
+        ? (rowsByTable.get("uncounted_sales") ?? []).filter((row) =>
+            locationIsVisible(profile, row["location_id"], allowedLocations),
+          )
+        : [],
+    barcode_candidates: ["ADMIN", "MANAGER", "WAREHOUSE"].includes(profile.role)
+      ? (rowsByTable.get("barcode_candidates") ?? []).filter((row) =>
+          locationIsVisible(profile, row["location_id"], allowedLocations),
+        )
+      : [],
+    category_reviews: ["ADMIN", "MANAGER"].includes(profile.role)
+      ? (rowsByTable.get("category_reviews") ?? []).filter((row) =>
+          locationIsVisible(profile, row["location_id"], allowedLocations),
+        )
+      : [],
   };
   return { tables };
 }
@@ -261,7 +310,7 @@ export function errorResponse(error: unknown, fallback: string) {
   }
 
   if (error instanceof Error && error.name === "AuthConfigurationError") {
-    console.error("RetailFlow staff authentication is not configured.", error);
+    console.error("DailyPlazaa staff authentication is not configured.", error);
     return jsonResponse(
       {
         error: "Staff sign-in is temporarily unavailable. Please contact your store administrator.",
@@ -271,9 +320,9 @@ export function errorResponse(error: unknown, fallback: string) {
   }
 
   if (error instanceof Error && error.name === "SupabaseServerConfigurationError") {
-    console.error("RetailFlow server database configuration is incomplete.", error);
+    console.error("DailyPlazaa server database configuration is incomplete.", error);
     return jsonResponse(
-      { error: "RetailFlow services are temporarily unavailable. Please try again later." },
+      { error: "DailyPlazaa services are temporarily unavailable. Please try again later." },
       503,
     );
   }

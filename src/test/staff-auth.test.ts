@@ -13,6 +13,7 @@ import {
   canAssignStaffLocations,
   canManageStaffRole,
   canManageStaffTarget,
+  canStaffSyncOperation,
 } from "@/lib/staff-access-policy";
 import { mergeReplicaRows } from "@/lib/replica-merge-policy";
 import {
@@ -31,9 +32,13 @@ describe("staff login identifiers", () => {
     expect(normalizeStaffIdentifier("+91-98765-43210")).toBe("phone:+919876543210");
   });
 
+  it("normalizes usernames for password sign-in", () => {
+    expect(normalizeStaffIdentifier("  Store-User_2 ")).toBe("username:store-user_2");
+  });
+
   it("rejects malformed login identifiers", () => {
-    expect(() => normalizeStaffIdentifier("not-a-login")).toThrow(
-      "Enter a valid mobile number in international format.",
+    expect(() => normalizeStaffIdentifier("x!")).toThrow(
+      "Enter a valid email, username or mobile number.",
     );
   });
 });
@@ -54,6 +59,7 @@ describe("Admin location policy", () => {
       type: "RETAIL",
       address: null,
       phone: null,
+      upi_vpa: null,
       is_active: true,
     });
   });
@@ -62,6 +68,20 @@ describe("Admin location policy", () => {
     expect(normalizeLocationInput({ name: "", code: "1", type: "RETAIL" })).toBeNull();
     expect(normalizeLocationInput({ name: "Store", code: "BAD CODE", type: "RETAIL" })).toBeNull();
     expect(normalizeLocationInput({ name: "Store", code: "MS01", type: "OTHER" })).toBeNull();
+    expect(
+      normalizeLocationInput({ name: "Store", code: "MS01", type: "RETAIL", upi_vpa: "invalid" }),
+    ).toBeNull();
+  });
+
+  it("normalizes the optional merchant UPI identifier for checkout QR codes", () => {
+    expect(
+      normalizeLocationInput({
+        name: "Store",
+        code: "MS01",
+        type: "RETAIL",
+        upi_vpa: "  Store.Pay@ExampleBank  ",
+      })?.upi_vpa,
+    ).toBe("store.pay@examplebank");
   });
 
   it("blocks deactivation until shifts, assignments, and sync alerts are clear", () => {
@@ -91,6 +111,18 @@ describe("role and location-scoped staff access", () => {
     expect(canManageStaffTarget("MANAGER", ["store-a"], "CASHIER", ["store-a", "store-b"])).toBe(
       false,
     );
+  });
+
+  it("enforces the Cashier, Manager, Admin and Warehouse operation boundaries", () => {
+    expect(canStaffSyncOperation("CASHIER", "invoice.finalize")).toBe(true);
+    expect(canStaffSyncOperation("ADMIN", "invoice.finalize")).toBe(false);
+    expect(canStaffSyncOperation("CASHIER", "cash.session.open")).toBe(true);
+    expect(canStaffSyncOperation("ADMIN", "cash.session.open")).toBe(false);
+    expect(canStaffSyncOperation("WAREHOUSE", "inventory.adjustment.create")).toBe(true);
+    expect(canStaffSyncOperation("WAREHOUSE", "purchase.receive")).toBe(false);
+    expect(canStaffSyncOperation("WAREHOUSE", "customer.create")).toBe(false);
+    expect(canStaffSyncOperation("WAREHOUSE", "product.update")).toBe(false);
+    expect(canStaffSyncOperation("MANAGER", "purchase.receive")).toBe(true);
   });
 
   it("preserves offline business rows but drops locations removed from the server snapshot", () => {
@@ -124,6 +156,8 @@ describe("app access policy and data projections", () => {
   it("exposes only the allowlisted public overview API", () => {
     expect(accessPolicy.api.public).toEqual(["/api/public-overview"]);
     expect(accessPolicy.api.staff).toContain("/api/retail-snapshot");
+    expect(accessPolicy.api.staff).toContain("/api/cash-session-override");
+    expect(accessPolicy.api.staff).toContain("/api/retail-workbook-import");
     expect(accessPolicy.api.signIn).toEqual(["/api/pos/login"]);
   });
 
@@ -206,12 +240,12 @@ describe("staff authentication errors", () => {
     const response = errorResponse(error, "Could not verify the staff session.");
     expect(response.status).toBe(503);
     await expect(response.json()).resolves.toEqual({
-      error: "RetailFlow services are temporarily unavailable. Please try again later.",
+      error: "DailyPlazaa services are temporarily unavailable. Please try again later.",
     });
   });
 });
 
-describe("RetailFlow API errors", () => {
+describe("DailyPlazaa API errors", () => {
   afterEach(() => vi.restoreAllMocks());
 
   it("preserves HTTP status and server message for authorization failures", async () => {
@@ -242,12 +276,12 @@ describe("RetailFlow API errors", () => {
     expect(
       userFacingError(
         new RetailApiError(
-          "RetailFlow services are temporarily unavailable. Please try again later.",
+          "DailyPlazaa services are temporarily unavailable. Please try again later.",
           503,
         ),
         "Could not sign in. Check your details and connection.",
       ),
-    ).toBe("RetailFlow services are temporarily unavailable. Please try again later.");
+    ).toBe("DailyPlazaa services are temporarily unavailable. Please try again later.");
   });
 
   it("does not expose arbitrary technical exceptions", () => {
@@ -259,10 +293,10 @@ describe("RetailFlow API errors", () => {
   it("shows a clear connection message for network failures", () => {
     expect(
       userFacingError(
-        new RetailApiError("Could not reach RetailFlow. Check your connection and try again.", 0),
+        new RetailApiError("Could not reach DailyPlazaa. Check your connection and try again.", 0),
         "Request failed.",
       ),
-    ).toBe("Could not reach RetailFlow. Check your connection and try again.");
+    ).toBe("Could not reach DailyPlazaa. Check your connection and try again.");
   });
 
   it("distinguishes origin, credential, and service failures", async () => {
@@ -282,7 +316,7 @@ describe("RetailFlow API errors", () => {
     expect(profileFailure.status).toBe(403);
     await expect(profileFailure.json()).resolves.toEqual({
       error:
-        "Your Supabase sign-in succeeded, but this account is not linked to an active RetailFlow staff role. Ask the project administrator to complete POS access setup.",
+        "Your Supabase sign-in succeeded, but this account is not linked to an active DailyPlazaa staff role. Ask the project administrator to complete POS access setup.",
     });
 
     const serviceFailure = posLoginErrorResponse(500);

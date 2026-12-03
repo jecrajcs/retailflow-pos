@@ -1,13 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import {
-  ArrowDownToLine,
-  Banknote,
-  CreditCard,
-  QrCode,
-  Trash2,
-  UserRound,
-  Wallet,
-} from "lucide-react";
+import { ArrowDownToLine, Banknote, CreditCard, QrCode, Trash2, Wallet } from "lucide-react";
 import { toast } from "sonner";
 import QRCodeSVG from "react-qr-code";
 import { Button } from "@/components/ui/button";
@@ -22,6 +14,12 @@ import { Input } from "@/components/ui/input";
 import { SearchableSelect } from "@/components/ui/searchable-select";
 import { cn } from "@/lib/utils";
 import {
+  DEFAULT_ENABLED_CASH_DENOMINATIONS,
+  parseEnabledCashDenominations,
+} from "@/lib/cash-denominations";
+import { getSetting, setSetting } from "@/lib/local-db";
+import { LOCAL_E2E_AUTH_ENABLED } from "@/lib/local-e2e";
+import {
   createPosInvoice,
   inr,
   type CartLine,
@@ -30,7 +28,12 @@ import {
   type PaymentMode,
   type PaymentSplitInput,
 } from "@/lib/pos";
-import { userFacingError } from "@/lib/retail-api";
+import { retailApi, userFacingError } from "@/lib/retail-api";
+import {
+  calculatePaymentAllocation,
+  suggestCashChange,
+  tenderAfterDenominationTap,
+} from "@/lib/payment-policy";
 
 const MODES: Array<{ value: PaymentMode; label: string; icon: typeof Banknote }> = [
   { value: "CASH", label: "Cash", icon: Banknote },
@@ -39,22 +42,11 @@ const MODES: Array<{ value: PaymentMode; label: string; icon: typeof Banknote }>
   { value: "CREDIT", label: "Udhar (Customer Credit)", icon: Wallet },
 ];
 
-const NOTES = [100, 200, 500, 2000];
-
-function suggestChange(amount: number) {
-  const denominations = [500, 200, 100, 50, 20, 10, 5, 2, 1, 0.5];
-  let remaining = Math.round(amount * 100) / 100;
-  return denominations.flatMap((denomination) => {
-    const count = Math.floor((remaining + 0.0001) / denomination);
-    remaining = Math.round((remaining - count * denomination) * 100) / 100;
-    return count ? [{ denomination, count }] : [];
-  });
-}
-
 interface Split {
   mode: PaymentMode;
   amount: string;
   tendered: string;
+  denominationEntryStarted?: boolean;
 }
 
 export function PaymentModal({
@@ -72,7 +64,9 @@ export function PaymentModal({
   onDiscountChange,
   minTotal,
   customer,
-  onPickCustomer,
+  walkIn = false,
+  upiVpa,
+  upiPayeeName,
   onPaid,
 }: {
   open: boolean;
@@ -90,7 +84,9 @@ export function PaymentModal({
   /** Sum of qty × floor (min allowed) price — bill discount cannot go below this. */
   minTotal: number;
   customer: Customer | null;
-  onPickCustomer: () => void;
+  walkIn?: boolean;
+  upiVpa: string | null;
+  upiPayeeName: string;
   onPaid: (result: InvoiceResult, payments: PaymentSplitInput[]) => void;
 }) {
   const maxDiscount = Math.max(subtotal - minTotal, 0);
@@ -101,33 +97,95 @@ export function PaymentModal({
   const [changeNotes, setChangeNotes] = useState<Array<{ denomination: number; count: number }>>(
     [],
   );
+  const [enabledDenominations, setEnabledDenominations] = useState(
+    DEFAULT_ENABLED_CASH_DENOMINATIONS,
+  );
+  const [denominationError, setDenominationError] = useState("");
+
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    const loadDenominations = async () => {
+      try {
+        const cached = await getSetting<unknown>("cash_enabled_denominations");
+        if (cached !== undefined && cached !== null) {
+          const parsed = parseEnabledCashDenominations(cached);
+          if (!parsed) throw new Error("The saved cash denomination setting is invalid.");
+          if (active) setEnabledDenominations(parsed);
+        }
+      } catch (error) {
+        if (active)
+          setDenominationError(
+            userFacingError(error, "Saved cash denomination settings could not be read."),
+          );
+      }
+
+      if (LOCAL_E2E_AUTH_ENABLED) return;
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        if (active)
+          setDenominationError(
+            "Offline: using saved cash denominations, or defaults if none are saved.",
+          );
+        return;
+      }
+
+      try {
+        const result = await retailApi<{ enabled_denominations: unknown }>(
+          "/api/cash-denominations",
+        );
+        const parsed = parseEnabledCashDenominations(result.enabled_denominations);
+        if (!parsed) throw new Error("The server returned an invalid cash denomination setting.");
+        if (active) {
+          setEnabledDenominations(parsed);
+          setDenominationError("");
+        }
+        try {
+          await setSetting("cash_enabled_denominations", parsed);
+        } catch (error) {
+          if (active)
+            setDenominationError(
+              userFacingError(
+                error,
+                "The cash settings loaded, but could not be saved for offline use on this device.",
+              ),
+            );
+        }
+      } catch (error) {
+        if (active)
+          setDenominationError(
+            `${userFacingError(error, "Could not refresh cash denomination settings.")} Using saved settings or defaults.`,
+          );
+      }
+    };
+    void loadDenominations();
+    return () => {
+      active = false;
+    };
+  }, [open]);
 
   useEffect(() => {
     if (open) {
-      setSplits([{ mode: "CASH", amount: String(total.toFixed(2)), tendered: "" }]);
+      setSplits([{ mode: "CASH", amount: "", tendered: "" }]);
       setBusy(false);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  const paid = useMemo(() => splits.reduce((s, x) => s + (Number(x.amount) || 0), 0), [splits]);
-  const remaining = Math.max(total - paid, 0);
-
-  const cashDue = useMemo(
-    () =>
-      splits.filter((s) => s.mode === "CASH").reduce((sum, s) => sum + (Number(s.amount) || 0), 0),
-    [splits],
+  const allocation = useMemo(() => calculatePaymentAllocation(total, splits), [total, splits]);
+  const { nonCashPaid, creditAllocated, cashTendered, cashApplied, paid, remaining, change } =
+    allocation;
+  const availableModes = walkIn ? MODES.filter((mode) => mode.value !== "CREDIT") : MODES;
+  const creditAvailable = walkIn
+    ? 0
+    : Math.max((customer?.credit_limit ?? 0) - (customer?.outstanding_balance ?? 0), 0);
+  const changeDenominationTotal = changeNotes.reduce(
+    (sum, item) => sum + item.denomination * item.count,
+    0,
   );
-  const cashTendered = useMemo(
-    () =>
-      splits
-        .filter((s) => s.mode === "CASH")
-        .reduce((sum, s) => sum + (Number(s.tendered) || 0), 0),
-    [splits],
-  );
-  const change = Math.max(cashTendered - cashDue, 0);
 
-  useEffect(() => setChangeNotes(suggestChange(change)), [change]);
+  useEffect(
+    () => setChangeNotes(suggestCashChange(change, enabledDenominations)),
+    [change, enabledDenominations],
+  );
 
   const upiAmount = splits
     .filter((s) => s.mode === "UPI")
@@ -143,35 +201,57 @@ export function PaymentModal({
       toast.error("Enter at least one payment amount");
       return;
     }
-    if (valid.some((s) => s.mode === "CREDIT") && !customer) {
-      toast.error("Udhar needs a registered customer", {
-        description: "Tap the customer chip to pick or add one first.",
+    if (!customer) {
+      toast.error("Select a customer before completing the bill.", {
+        description: "Choose a customer profile or add one from the customer search.",
       });
       return;
     }
-    if (remaining > 0.01 && !customer) {
-      toast.error("A customer is required for an unpaid balance", {
-        description: "Choose or add a customer, or collect the full amount before checkout.",
+    if (nonCashPaid + creditAllocated > total + 0.01) {
+      toast.error("Payment split exceeds the bill total", {
+        description: `Reduce UPI, card or customer credit by ${inr(nonCashPaid + creditAllocated - total)}.`,
       });
       return;
     }
-    if (paid > total + 0.01) {
-      toast.error("Payment amounts exceed the bill total", {
-        description: `Reduce the split by ${inr(paid - total)}.`,
+    if (creditAllocated > creditAvailable + 0.01) {
+      toast.error("Customer credit limit would be exceeded", {
+        description: `Available credit is ${inr(creditAvailable)}. Reduce the credit amount or collect another payment mode.`,
+      });
+      return;
+    }
+    if (paid + creditAllocated <= 0) {
+      toast.error("Enter a payment or customer credit amount");
+      return;
+    }
+    if (remaining > 0.01) {
+      toast.error("Allocate the full bill amount", {
+        description: `Collect the remaining ${inr(remaining)} or assign it to customer credit.`,
       });
       return;
     }
     setBusy(true);
     try {
+      let changeRemaining = change;
+      let cashApplyRemaining = Math.max(total - nonCashPaid - creditAllocated, 0);
       const payments: PaymentSplitInput[] = valid.map((s) => {
         const amount = Number(s.amount);
         if (s.mode === "CASH") {
-          const tendered = Number(s.tendered) || amount;
+          const applied = Math.min(amount, cashApplyRemaining);
+          cashApplyRemaining -= applied;
+          const changeGiven = Math.min(changeRemaining, Math.max(amount - applied, 0));
+          changeRemaining -= changeGiven;
           return {
-            amount,
+            amount: applied,
             mode: s.mode,
-            tendered,
-            change_given: Math.max(tendered - amount, 0),
+            tendered: amount,
+            change_given: changeGiven,
+            ...(changeGiven > 0
+              ? {
+                  change_denominations: Object.fromEntries(
+                    changeNotes.map(({ denomination, count }) => [String(denomination), count]),
+                  ),
+                }
+              : {}),
           };
         }
         return { amount, mode: s.mode };
@@ -183,6 +263,8 @@ export function PaymentModal({
         cashierId,
         cashierName,
         customerId: customer?.id ?? null,
+        customerSegment: customer?.segment ?? null,
+        orderType: walkIn ? "Walk-in" : "Registered customer",
         discount,
         businessDate,
         items: lines.map((l) => ({
@@ -192,6 +274,7 @@ export function PaymentModal({
           uom: l.uom,
           discount: l.discount,
           total: l.quantity * l.unit_price - l.discount,
+          unit_cost_snapshot: l.product.purchase_cost,
         })),
         payments,
       });
@@ -211,7 +294,7 @@ export function PaymentModal({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-lg">
+      <DialogContent className="max-h-[90dvh] w-[calc(100vw-1rem)] max-w-3xl overflow-y-auto">
         <DialogHeader>
           <DialogTitle>Collect payment</DialogTitle>
           <DialogDescription>
@@ -219,6 +302,18 @@ export function PaymentModal({
             change.
           </DialogDescription>
         </DialogHeader>
+
+        <div className="rounded-lg border bg-muted/40 px-3 py-2 text-sm">
+          <div className="text-xs font-medium uppercase text-muted-foreground">Customer</div>
+          <div className="mt-0.5 truncate font-semibold">
+            {walkIn ? "Walk-in" : customer?.name || customer?.mobile}
+          </div>
+          {!walkIn && customer?.credit_limit ? (
+            <div className="text-xs text-muted-foreground">
+              Credit limit {inr(customer.credit_limit)}
+            </div>
+          ) : null}
+        </div>
 
         <div className="grid grid-cols-3 gap-2 text-center">
           <div className="rounded-lg border bg-muted/40 p-2">
@@ -265,39 +360,45 @@ export function PaymentModal({
           </div>
         </div>
 
-        <button
-          onClick={onPickCustomer}
-          className={cn(
-            "flex w-full items-center gap-2 rounded-lg border px-3 py-2 text-sm",
-            customer ? "border-primary/40 bg-primary/5" : "border-dashed text-muted-foreground",
-          )}
-        >
-          <UserRound className="h-4 w-4" />
-          {customer
-            ? `${customer.name}${customer.credit_limit > 0 ? ` · credit limit ${inr(customer.credit_limit)}` : ""}`
-            : "Walk-in — tap to attach a customer (needed for Udhar)"}
-        </button>
+        {denominationError && (
+          <p
+            role="status"
+            className="rounded-md border border-warning/40 bg-warning/10 p-2 text-xs"
+          >
+            {denominationError}
+          </p>
+        )}
 
         <div className="space-y-2">
           {splits.map((s, i) => {
             const Icon = MODES.find((m) => m.value === s.mode)?.icon ?? Banknote;
             return (
               <div key={i} className="space-y-1.5">
-                <div className="flex items-center gap-2">
+                <div className="grid grid-cols-[2rem_minmax(0,0.8fr)_minmax(0,1fr)_auto] items-center gap-2 sm:flex">
                   <div className="flex h-9 w-9 items-center justify-center rounded-md border bg-muted/40">
                     <Icon className="h-4 w-4" />
                   </div>
                   <SearchableSelect
-                    className="w-44"
+                    className="min-w-0 sm:w-44 sm:shrink-0"
                     value={s.mode}
                     onValueChange={(value) => updateSplit(i, { mode: value as PaymentMode })}
-                    options={MODES.map((mode) => ({ value: mode.value, label: mode.label }))}
+                    options={availableModes
+                      .filter(
+                        (mode) =>
+                          mode.value === s.mode ||
+                          !splits.some((split, index) => index !== i && split.mode === mode.value),
+                      )
+                      .map((mode) => ({ value: mode.value, label: mode.label }))}
                   />
                   <Input
                     type="number"
-                    className="text-right"
+                    className="min-w-0 text-right"
                     value={s.amount}
-                    onChange={(e) => updateSplit(i, { amount: e.target.value })}
+                    onChange={(e) =>
+                      updateSplit(i, { amount: e.target.value, denominationEntryStarted: false })
+                    }
+                    aria-label={s.mode === "CASH" ? "Cash tendered" : `${s.mode} payment amount`}
+                    placeholder={s.mode === "CASH" ? "Cash received" : "Amount applied"}
                   />
                   {splits.length > 1 && (
                     <Button
@@ -310,31 +411,47 @@ export function PaymentModal({
                   )}
                 </div>
                 {s.mode === "CASH" && (
-                  <div className="flex items-center gap-1.5 pl-11">
-                    <Input
-                      type="number"
-                      className="h-8 w-32 text-right"
-                      placeholder="Cash tendered"
-                      value={s.tendered}
-                      onChange={(e) => updateSplit(i, { tendered: e.target.value })}
-                    />
-                    {NOTES.map((n) => (
+                  <div className="flex flex-wrap items-center gap-1.5 pl-0 sm:pl-11">
+                    {enabledDenominations.map((n) => (
                       <button
                         key={n}
-                        onClick={() =>
-                          updateSplit(i, { tendered: String((Number(s.tendered) || 0) + n) })
-                        }
+                        onClick={() => {
+                          updateSplit(i, {
+                            amount: tenderAfterDenominationTap(
+                              s.amount,
+                              n,
+                              !s.denominationEntryStarted,
+                            ),
+                            denominationEntryStarted: true,
+                          });
+                        }}
                         className="rounded-md border bg-card px-2 py-1 text-xs font-medium tabular-nums hover:border-primary/40 hover:bg-accent"
                       >
                         +₹{n}
                       </button>
                     ))}
                     <button
-                      onClick={() => updateSplit(i, { tendered: String(cashDue.toFixed(2)) })}
+                      onClick={() =>
+                        updateSplit(i, {
+                          amount: String(
+                            Math.max(total - nonCashPaid - creditAllocated, 0).toFixed(2),
+                          ),
+                          denominationEntryStarted: false,
+                        })
+                      }
                       className="rounded-md border bg-primary/10 px-2 py-1 text-xs font-semibold text-primary hover:bg-primary/15"
                     >
                       Exact
                     </button>
+                    <span className="ml-auto text-xs text-muted-foreground">
+                      Applied{" "}
+                      {inr(
+                        Math.min(
+                          Number(s.amount) || 0,
+                          Math.max(total - nonCashPaid - creditAllocated, 0),
+                        ),
+                      )}
+                    </span>
                   </div>
                 )}
               </div>
@@ -344,27 +461,37 @@ export function PaymentModal({
             <Button
               variant="outline"
               size="sm"
+              disabled={
+                !availableModes.some((mode) => !splits.some((split) => split.mode === mode.value))
+              }
               onClick={() =>
-                setSplits((prev) => [...prev, { mode: "UPI", amount: "", tendered: "" }])
+                setSplits((prev) => {
+                  const nextMode = availableModes.find(
+                    (mode) => !prev.some((split) => split.mode === mode.value),
+                  )?.value;
+                  return nextMode ? [...prev, { mode: nextMode, amount: "", tendered: "" }] : prev;
+                })
               }
             >
               + Add split
             </Button>
             <div className="text-sm">
-              Remaining:{" "}
+              Unallocated balance:{" "}
               <b className={remaining > 0 ? "text-warning" : "text-success"}>{inr(remaining)}</b>
-              {remaining > 0 && (
-                <span className="ml-1 text-xs text-muted-foreground">(stays on invoice)</span>
+              {creditAllocated > 0 && (
+                <span className="ml-1 text-xs text-muted-foreground">
+                  · {inr(creditAllocated)} on customer credit
+                </span>
               )}
             </div>
           </div>
         </div>
 
-        {upiAmount > 0 && (
+        {upiAmount > 0 && upiVpa && (
           <div className="flex items-center gap-3 rounded-lg border bg-muted/40 p-3">
             <div className="h-28 w-28 rounded bg-white p-1" aria-label="UPI payment QR code">
               <QRCodeSVG
-                value={`upi://pay?pn=${encodeURIComponent("RetailHub Store")}&am=${upiAmount.toFixed(2)}&cu=INR`}
+                value={`upi://pay?pa=${encodeURIComponent(upiVpa)}&pn=${encodeURIComponent(upiPayeeName)}&am=${upiAmount.toFixed(2)}&cu=INR`}
                 size={104}
               />
             </div>
@@ -372,17 +499,23 @@ export function PaymentModal({
               <div className="font-medium">Scan to pay via UPI</div>
               <div className="text-muted-foreground">Amount: {inr(upiAmount)}</div>
               <div className="text-xs text-muted-foreground">
-                Any UPI app · shows in customer's scanner
+                Scan with a UPI app. Confirm the payment in your merchant app.
               </div>
             </div>
           </div>
         )}
+        {upiAmount > 0 && !upiVpa && (
+          <p className="rounded-lg border border-warning/40 bg-warning/10 p-3 text-sm">
+            No merchant UPI ID is configured for this store. Collect UPI using the store’s verified
+            merchant app, then record the amount here.
+          </p>
+        )}
 
-        {cashDue > 0 && (
+        {cashTendered > 0 && (
           <div className="grid grid-cols-2 gap-2">
             <div className="rounded-lg border bg-muted/40 p-3">
               <div className="text-[10px] font-semibold uppercase text-muted-foreground">
-                Cash received
+                Cash received · applied {inr(cashApplied)}
               </div>
               <div className="mt-1 text-xl font-bold tabular-nums">{inr(cashTendered)}</div>
             </div>
@@ -409,7 +542,7 @@ export function PaymentModal({
         {change > 0 && (
           <div className="rounded-lg border bg-muted/40 p-3">
             <div className="text-xs font-semibold uppercase text-muted-foreground">
-              Suggested change notes · adjust the note count
+              Suggested change · adjust the notes and coins actually returned
             </div>
             <div className="mt-2 flex flex-wrap gap-2">
               {changeNotes.map(({ denomination, count }) => (
@@ -418,7 +551,7 @@ export function PaymentModal({
                   className="flex items-center gap-1 rounded-md border bg-background px-2 py-1 text-xs font-medium tabular-nums"
                 >
                   <button
-                    aria-label={`Remove one ${denomination} rupee note`}
+                    aria-label={`Remove one ${denomination} rupee denomination`}
                     className="rounded px-1 hover:bg-muted"
                     onClick={() =>
                       setChangeNotes((items) =>
@@ -433,10 +566,10 @@ export function PaymentModal({
                     −
                   </button>
                   <span>
-                    {denomination < 1 ? `${denomination * 100}p` : `₹${denomination}`} × {count}
+                    ₹{denomination < 1 ? denomination.toFixed(2) : denomination} × {count}
                   </span>
                   <button
-                    aria-label={`Add one ${denomination} rupee note`}
+                    aria-label={`Add one ${denomination} rupee denomination`}
                     className="rounded px-1 hover:bg-muted"
                     onClick={() =>
                       setChangeNotes((items) =>
@@ -453,11 +586,35 @@ export function PaymentModal({
                 </div>
               ))}
             </div>
+            <div
+              className={cn(
+                "mt-2 text-xs",
+                Math.abs(changeDenominationTotal - change) > 0.01
+                  ? "text-destructive"
+                  : "text-success",
+              )}
+            >
+              Returned: {inr(changeDenominationTotal)} ·{" "}
+              {Math.abs(changeDenominationTotal - change) <= 0.01
+                ? "matches change"
+                : `adjust by ${inr(Math.abs(changeDenominationTotal - change))}`}
+            </div>
           </div>
         )}
 
-        <Button className="h-11 text-base" onClick={confirm} disabled={busy || paid <= 0}>
-          {busy ? "Saving…" : `Confirm bill — ${inr(Math.min(paid, total))}`}
+        <Button
+          className="h-11 text-base"
+          onClick={confirm}
+          disabled={
+            busy ||
+            paid + creditAllocated <= 0 ||
+            remaining > 0.01 ||
+            !customer ||
+            creditAllocated > creditAvailable + 0.01 ||
+            (change > 0 && Math.abs(changeDenominationTotal - change) > 0.01)
+          }
+        >
+          {busy ? "Saving…" : `Confirm bill — ${inr(Math.min(paid + creditAllocated, total))}`}
         </Button>
       </DialogContent>
     </Dialog>
